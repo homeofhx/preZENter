@@ -105,7 +105,7 @@ struct ContentSourceCatalog {
         }
     }
 
-    func liveWindowName(for source: ContentSource) -> String? {
+    func presentationName(for source: ContentSource) -> String? {
         guard let title = title(for: source) else { return nil }
         guard case .applicationWindow = source else { return title }
         return title.components(separatedBy: ":").first ?? title

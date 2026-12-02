@@ -205,6 +205,19 @@ extension AppDelegate {
         stopPresenting(self)
     }
 
+    @objc func showLiveWindow(_ sender: Any?) {
+        guard let liveWindow = liveWindow?.window else { return }
+
+        if #available(macOS 14.0, *) {
+            NSApp.activate()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+
+        if liveWindow.isMiniaturized { liveWindow.deminiaturize(sender) }
+        liveWindow.makeKeyAndOrderFront(sender)
+    }
+
     private func sourceFromMenu(_ item: NSMenuItem, kind: ContentSourceKind) -> ContentSource? {
         guard item.tag > 0 else { return nil }
         return catalog.source(kind: kind, at: item.tag - 1)
@@ -228,10 +241,10 @@ private extension AppDelegate {
         }
 
         let title = selectedSource.flatMap { catalog.title(for: $0) } ?? ""
-        let liveWindowName = selectedSource.flatMap { catalog.liveWindowName(for: $0) }
-        liveWindow?.setPresentedSourceName(liveWindowName)
+        let presentationName = selectedSource.flatMap { catalog.presentationName(for: $0) }
+        liveWindow?.setPresentedSourceName(presentationName)
         liveContentIndicator.stringValue = title.isEmpty ? "Nothing" : AppDelegate.truncatedContentName(title)
-        menuBarShortcuts.updatePresentingIndicator(with: title)
+        menuBarShortcuts.updatePresentingIndicator(with: presentationName ?? "")
     }
 
     func presentSettings() {
@@ -285,8 +298,8 @@ private extension AppDelegate {
     }
 
     static func truncatedContentName(_ name: String) -> String {
-        guard name.count > 42 else { return name }
-        return String(name.prefix(42)) + "..."
+        guard name.count > 45 else { return name }
+        return String(name.prefix(45)) + "..."
     }
 
 }
@@ -326,10 +339,7 @@ private extension AppDelegate {
                            action: #selector(menuBarAudioOutputDeviceHandler(_:)))
     }
 
-    func updateSubMenuItems(_ menu: NSMenu,
-                            from items: [(title: String, tag: Int)],
-                            emptyMessage: String,
-                            action: Selector) {
+    func updateSubMenuItems(_ menu: NSMenu, from items: [(title: String, tag: Int)], emptyMessage: String, action: Selector) {
         menu.removeAllItems()
 
         guard !items.isEmpty else {
@@ -569,6 +579,22 @@ extension AppDelegate: NSApplicationDelegate {
         presenterTimer.pauseTimer()
         appEnvironmentController.stop()
         presentationCoordinator?.shutdown()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard liveWindow?.window?.isMiniaturized == true else { return true }
+        showLiveWindow(sender)
+        return false
+    }
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        guard liveWindow?.window?.isMiniaturized == true else { return nil }
+
+        let menu = NSMenu()
+        let liveWindowItem = NSMenuItem(title: "Live Window", action: #selector(showLiveWindow(_:)), keyEquivalent: "")
+        liveWindowItem.target = self
+        menu.addItem(liveWindowItem)
+        return menu
     }
 
 }

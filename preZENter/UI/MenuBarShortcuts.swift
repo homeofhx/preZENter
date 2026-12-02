@@ -59,9 +59,9 @@ final class MenuBarShortcuts {
         button.attributedTitle = title
     }
     
-    func updatePresentingIndicator(with contentName: String) {
-        let contentText = contentName.isEmpty ? "Select something to present..." : "Presenting: \(contentName)"
-        currentPresentedContentText?.title = contentText
+    func updatePresentingIndicator(with sourceName: String) {
+        let title = sourceName.isEmpty ? "Select something to present..." : "Presenting \(sourceName)"
+        currentPresentedContentText?.title = title
     }
     
     private func setupMenu() {

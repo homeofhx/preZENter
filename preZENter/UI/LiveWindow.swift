@@ -24,6 +24,7 @@ final class LiveWindow: NSWindowController {
     private var lifecycleObservers: [NSObjectProtocol] = []
     private var titleBarTrackingArea: NSTrackingArea?
     private weak var titleBarTrackingView: NSView?
+    private var usesSystemManagedFullScreenTitleBar = false
 
     convenience init() {
         let liveWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1024, height: 576),
@@ -231,6 +232,30 @@ final class LiveWindow: NSWindowController {
 
     private func registerLifecycleObservers() {
         lifecycleObservers.append(NotificationCenter.default.addObserver(
+            forName: NSWindow.willEnterFullScreenNotification,
+            object: window,
+            queue: .main) { [weak self] _ in
+                guard let self = self else { return }
+                self.usesSystemManagedFullScreenTitleBar = true
+                self.setTitleBarVisible(true)
+        })
+        lifecycleObservers.append(NotificationCenter.default.addObserver(
+            forName: NSWindow.didEnterFullScreenNotification,
+            object: window,
+            queue: .main) { [weak self] _ in
+                guard let self = self else { return }
+                self.usesSystemManagedFullScreenTitleBar = true
+                self.setTitleBarVisible(true)
+        })
+        lifecycleObservers.append(NotificationCenter.default.addObserver(
+            forName: NSWindow.didExitFullScreenNotification,
+            object: window,
+            queue: .main) { [weak self] _ in
+                guard let self = self else { return }
+                self.usesSystemManagedFullScreenTitleBar = false
+                self.updateTitleBarVisibilityForCurrentMouseLocation()
+        })
+        lifecycleObservers.append(NotificationCenter.default.addObserver(
             forName: NSWindow.didResizeNotification,
             object: window,
             queue: .main) { [weak self] _ in
@@ -303,10 +328,23 @@ final class LiveWindow: NSWindowController {
 
     private func setTitleBarVisible(_ isVisible: Bool) {
         guard let liveWindow = window else { return }
+
+        let isFullScreen = usesSystemManagedFullScreenTitleBar || liveWindow.styleMask.contains(.fullScreen)
+        if isFullScreen {
+            liveWindow.titleVisibility = .visible
+            liveWindow.titlebarAppearsTransparent = false
+            setStandardWindowButtonsHidden(false, in: liveWindow)
+            return
+        }
+
         liveWindow.titleVisibility = isVisible ? .visible : .hidden
         liveWindow.titlebarAppearsTransparent = !isVisible
+        setStandardWindowButtonsHidden(!isVisible, in: liveWindow)
+    }
+
+    private func setStandardWindowButtonsHidden(_ isHidden: Bool, in window: NSWindow) {
         [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton].forEach {
-            liveWindow.standardWindowButton($0)?.isHidden = !isVisible
+            window.standardWindowButton($0)?.isHidden = isHidden
         }
     }
 
