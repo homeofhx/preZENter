@@ -87,14 +87,7 @@ private extension AppDelegate {
     }
 
     @IBAction func stopPresenting(_ sender: Any) {
-        selectedSource = nil
-        syncAllGridsToSelection()
-        setupLiveWindow()
-
-        liveWindow?.performTransition { [weak self] in
-            guard let self = self, self.selectedSource == nil else { return }
-            self.presentationCoordinator?.stopAndShowIdle()
-        }
+        transitionToSource(nil)
     }
 
 }
@@ -137,23 +130,26 @@ private extension AppDelegate {
             return
         }
 
+        transitionToSource(source)
+    }
+
+    func handleSourceLost(_ source: ContentSource) {
+        guard selectedSource == source else { return }
+        transitionToSource(nil)
+    }
+
+    func transitionToSource(_ source: ContentSource?) {
         selectedSource = source
         syncAllGridsToSelection()
         setupLiveWindow()
         liveWindow?.performTransition { [weak self] in
             guard let self = self, self.selectedSource == source else { return }
-            self.presentationCoordinator?.present(source)
-        }
-    }
-
-    func handleSourceLost(_ source: ContentSource) {
-        guard selectedSource == source else { return }
-        selectedSource = nil
-        syncAllGridsToSelection()
-        setupLiveWindow()
-        liveWindow?.performTransition { [weak self] in
-            guard let self = self, self.selectedSource == nil else { return }
-            self.presentationCoordinator?.stopAndShowIdle()
+            self.liveWindow?.setPresentedSourceName(source.flatMap { self.catalog.presentationName(for: $0) })
+            if let source = source {
+                self.presentationCoordinator?.present(source)
+            } else {
+                self.presentationCoordinator?.stopAndShowIdle()
+            }
         }
     }
 
@@ -242,7 +238,6 @@ private extension AppDelegate {
 
         let title = selectedSource.flatMap { catalog.title(for: $0) } ?? ""
         let presentationName = selectedSource.flatMap { catalog.presentationName(for: $0) }
-        liveWindow?.setPresentedSourceName(presentationName)
         liveContentIndicator.stringValue = title.isEmpty ? "Nothing" : AppDelegate.truncatedContentName(title)
         menuBarShortcuts.updatePresentingIndicator(with: presentationName ?? "")
     }
@@ -399,18 +394,20 @@ private extension AppDelegate {
     func refreshWindowGrid(snapshot: ContentSourceCatalog, refreshID: UInt64) {
         guard let grid = windowGridView else { return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self, weak grid] in
-            let items = snapshot.windows.map { window -> (name: String, thumbnail: NSImage?) in
-                let thumbnail = CGWindowListCreateImage(.null,
-                                                        .optionIncludingWindow,
-                                                        window.windowID,
-                                                        [.bestResolution, .boundsIgnoreFraming])
-                    .map { NSImage(cgImage: $0, size: .zero) }
-                return (window.title, thumbnail)
+            let thumbnails = snapshot.windows.map { window in
+                CGWindowListCreateImage(.null,
+                                        .optionIncludingWindow,
+                                        window.windowID,
+                                        [.bestResolution, .boundsIgnoreFraming]).map { NSImage(cgImage: $0, size: .zero) }
             }
             DispatchQueue.main.async {
                 guard let self = self,
                       let grid = grid,
                       self.gridRefreshID == refreshID else { return }
+                let items = zip(snapshot.windows, thumbnails).map { window, thumbnail in
+                    let appIcon = window.ownerPID.flatMap { NSRunningApplication(processIdentifier: $0)?.icon }
+                    return ContentGridView.Item(name: window.title, thumbnail: thumbnail, appIcon: appIcon)
+                }
                 grid.populateGridItems(items: items,
                                        selectedIndex: self.selectedIndex(in: snapshot, kind: .applicationWindow),
                                        emptyMessage: ContentSourceKind.applicationWindow.emptyStateMessage) {
@@ -425,9 +422,9 @@ private extension AppDelegate {
     func refreshScreenGrid(snapshot: ContentSourceCatalog, refreshID: UInt64) {
         guard let grid = screenGridView else { return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self, weak grid] in
-            let items = snapshot.screens.map { screen -> (name: String, thumbnail: NSImage?) in
+            let items = snapshot.screens.map { screen in
                 let thumbnail = CGDisplayCreateImage(screen.displayID).map { NSImage(cgImage: $0, size: .zero) }
-                return (screen.title, thumbnail)
+                return ContentGridView.Item(name: screen.title, thumbnail: thumbnail)
             }
             DispatchQueue.main.async {
                 guard let self = self,
@@ -447,7 +444,7 @@ private extension AppDelegate {
     func refreshVideoDeviceGrid(snapshot: ContentSourceCatalog) {
         guard let grid = videoGridView else { return }
         let thumbnail = ContentSourceCardView.videoDevThumbnail(size: NSSize(width: 160, height: 90))
-        let items = snapshot.videoDevices.map { ($0.name, Optional(thumbnail)) }
+        let items = snapshot.videoDevices.map { ContentGridView.Item(name: $0.name, thumbnail: thumbnail) }
         grid.populateGridItems(items: items,
                                selectedIndex: selectedIndex(in: snapshot, kind: .videoDevice),
                                emptyMessage: ContentSourceKind.videoDevice.emptyStateMessage) {
@@ -460,7 +457,7 @@ private extension AppDelegate {
     func refreshIOSDeviceGrid(snapshot: ContentSourceCatalog) {
         guard let grid = iOSDeviceGridView else { return }
         let thumbnail = ContentSourceCardView.iOSDeviceThumbnail(size: NSSize(width: 160, height: 90))
-        let items = snapshot.iOSDevices.map { ($0.name, Optional(thumbnail)) }
+        let items = snapshot.iOSDevices.map { ContentGridView.Item(name: $0.name, thumbnail: thumbnail) }
         grid.populateGridItems(items: items,
                                selectedIndex: selectedIndex(in: snapshot, kind: .iOSDevice),
                                emptyMessage: ContentSourceKind.iOSDevice.emptyStateMessage) {

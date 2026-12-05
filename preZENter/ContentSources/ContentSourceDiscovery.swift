@@ -29,7 +29,9 @@ final class ContentSourceDiscovery {
                   applicationName != "preZENter",
                   let windowNumber = window[kCGWindowNumber as String] as? NSNumber else { return nil }
 
-            return WindowSource(title: "\(applicationName): \(windowTitle)", windowID: windowNumber.uint32Value)
+            return WindowSource(title: "\(applicationName): \(windowTitle)",
+                                windowID: windowNumber.uint32Value,
+                                ownerPID: window[kCGWindowOwnerPID as String] as? pid_t)
         }
     }
 

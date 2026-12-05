@@ -1,6 +1,18 @@
 import Cocoa
 
 final class ContentGridView: NSView {
+
+    struct Item {
+        let name: String
+        let thumbnail: NSImage?
+        let appIcon: NSImage?
+
+        init(name: String, thumbnail: NSImage?, appIcon: NSImage? = nil) {
+            self.name = name
+            self.thumbnail = thumbnail
+            self.appIcon = appIcon
+        }
+    }
     
     override var isFlipped: Bool { return true }   // Flip so NSView coordinate system reads up-down
     
@@ -18,10 +30,7 @@ final class ContentGridView: NSView {
     private static let columns: Int = 3
     private static let padding: CGFloat = 8
     
-    func populateGridItems(items: [(name: String, thumbnail: NSImage?)],
-                           selectedIndex: Int?,
-                           emptyMessage: String,
-                           onSelect: @escaping (Int) -> Void) {
+    func populateGridItems(items: [Item], selectedIndex: Int?, emptyMessage: String, onSelect: @escaping (Int) -> Void) {
         cards.forEach { $0.removeFromSuperview() }
         cards = []
         
@@ -45,7 +54,8 @@ final class ContentGridView: NSView {
             
             let card = ContentSourceCardView(frame: NSRect(x: x, y: y, width: itemWidth, height: itemHeight),
                                              name: item.name,
-                                             thumbnail: item.thumbnail)
+                                             thumbnail: item.thumbnail,
+                                             appIcon: item.appIcon)
             card.isSelected = (index == selectedIndex)
             
             let captured = index
@@ -103,7 +113,7 @@ final class ContentSourceCardView: NSView {
     private let preview = NSImageView()
     private let label = NSTextField(labelWithString: "")
     
-    init(frame: NSRect, name: String, thumbnail: NSImage?) {
+    init(frame: NSRect, name: String, thumbnail: NSImage?, appIcon: NSImage?) {
         super.init(frame: frame)
         wantsLayer = true
         layer?.cornerRadius = 6
@@ -118,8 +128,26 @@ final class ContentSourceCardView: NSView {
         preview.wantsLayer = true
         preview.layer?.cornerRadius = 4
         preview.layer?.masksToBounds = true
-        preview.image = thumbnail ?? ContentSourceCardView.noSourceThumbnail(size: NSSize(width: frame.width - pad * 2, height: previewHeight))
+        let previewImage = thumbnail ?? ContentSourceCardView.noSourceThumbnail(size: preview.bounds.size)
+        preview.image = previewImage
         addSubview(preview)
+
+        if let appIcon = appIcon {
+            let imageSize = previewImage.size
+            let scale = min(preview.frame.width / imageSize.width, preview.frame.height / imageSize.height)
+            let imageRight = preview.frame.midX + imageSize.width * scale / 2
+            let imageBottom = preview.frame.midY + imageSize.height * scale / 2
+            let iconSize: CGFloat = 30
+            let iconInset: CGFloat = 5
+            let iconFrame = NSRect(x: max(preview.frame.minX, imageRight - iconSize - iconInset),
+                                   y: max(preview.frame.minY, imageBottom - iconSize - iconInset),
+                                   width: iconSize,
+                                   height: iconSize)
+            let iconView = NSImageView(frame: iconFrame)
+            iconView.image = appIcon
+            iconView.imageScaling = .scaleProportionallyUpOrDown
+            addSubview(iconView)
+        }
         
         // Content name label at the bottom
         label.frame = NSRect(x: pad, y: previewHeight + pad + 2, width: frame.width - pad * 2, height: labelHeight)

@@ -35,6 +35,7 @@ enum ContentSource: Equatable {
 struct WindowSource: Equatable {
     let title: String
     let windowID: CGWindowID
+    let ownerPID: pid_t?
 
     var source: ContentSource { return .applicationWindow(windowID) }
 }
