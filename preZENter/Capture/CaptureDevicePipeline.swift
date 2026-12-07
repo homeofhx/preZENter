@@ -1,12 +1,7 @@
 import Cocoa
 import AVFoundation
 
-enum CapturePreviewChannel: Equatable {
-    case videoDevice
-    case iOSDevice
-}
-
-final class CaptureDevicePipeline {
+final class CaptureDevicePipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
     struct Activation: Equatable {
         let uniqueID: String
@@ -14,14 +9,15 @@ final class CaptureDevicePipeline {
     }
 
     var onDeviceLost: ((Activation) -> Void)?
+    var onVideoFrame: ((CMSampleBuffer, Activation) -> Void)?
 
-    private let channel: CapturePreviewChannel
     private let sessionQueue: DispatchQueue
     private let stateLock = NSLock()
-    private var requestedActivation: Activation?
 
+    private var requestedActivation: Activation?
     private var currentDevice: AVCaptureDevice?
     private var currentSession: AVCaptureSession?
+    private var videoDataOutput: AVCaptureVideoDataOutput?
     private var audioPreviewOutput: AVCaptureAudioPreviewOutput?
     private var audioDataOutput: AVCaptureAudioDataOutput?
     private var monoAudioPreview: MonoAudioPreview?
@@ -29,22 +25,25 @@ final class CaptureDevicePipeline {
     private var isAudioMuted = false
     private var usesMonoAudioOutput = false
 
-    init(channel: CapturePreviewChannel, queueLabel: String) {
-        self.channel = channel
+    // Accessed on the main queue alongside the video output delegate.
+    private var videoPreview: (output: AVCaptureVideoDataOutput, activation: Activation)?
+
+    init(queueLabel: String) {
         sessionQueue = DispatchQueue(label: queueLabel)
+        super.init()
     }
 
-    func activate(uniqueID: String, presentationID: UInt64, liveWindow: LiveWindow) {
+    func activate(uniqueID: String, presentationID: UInt64) {
         let activation = Activation(uniqueID: uniqueID, presentationID: presentationID)
         setRequestedActivation(activation)
 
-        sessionQueue.async { [weak self, weak liveWindow] in
-            guard let self = self, let liveWindow = liveWindow else { return }
+        sessionQueue.async { [weak self] in
+            guard let self = self, self.isRequested(activation) else { return }
 
-            if let session = self.currentSession,
+            if let output = self.videoDataOutput,
                self.currentDevice?.uniqueID == uniqueID {
                 self.applyAudioOutput(isActive: true)
-                self.present(session, activation: activation, liveWindow: liveWindow)
+                self.startDeliveringVideoFrames(from: output, activation: activation)
                 return
             }
 
@@ -54,33 +53,25 @@ final class CaptureDevicePipeline {
                 self.reportDeviceLost(activation)
                 return
             }
-            self.buildAndStartSession(device: device, activation: activation, liveWindow: liveWindow)
+            self.buildAndStartSession(device: device, activation: activation)
         }
     }
 
-    func deactivate(liveWindow: LiveWindow) {
-        let oldActivation = replaceRequestedActivation(with: nil)
-        guard let activation = oldActivation else { return }
+    func deactivate() {
+        videoPreview = nil
+        guard replaceRequestedActivation(with: nil) != nil else { return }
 
-        sessionQueue.async { [weak self, weak liveWindow] in
+        sessionQueue.async { [weak self] in
             guard let self = self else { return }
             self.applyAudioOutput(isActive: false)
-            guard let session = self.currentSession else { return }
-            DispatchQueue.main.async {
-                liveWindow?.hideCapturePreview(session: session, channel: self.channel, presentationID: activation.presentationID)
-            }
+            self.videoDataOutput?.setSampleBufferDelegate(nil, queue: nil)
         }
     }
 
-    func shutdown(liveWindow: LiveWindow) {
+    func shutdown() {
+        videoPreview = nil
         setRequestedActivation(nil)
-        sessionQueue.async { [weak self, weak liveWindow] in
-            guard let self = self else { return }
-            if let session = self.currentSession {
-                DispatchQueue.main.async { liveWindow?.detachCapturePreview(session: session, channel: self.channel) }
-            }
-            self.teardownCurrentSession()
-        }
+        sessionQueue.async { self.teardownCurrentSession() }
     }
 
     func updateAudioConfiguration(volume: Float, isMuted: Bool, usesMonoOutput: Bool) {
@@ -93,7 +84,7 @@ final class CaptureDevicePipeline {
         }
     }
 
-    private func buildAndStartSession(device: AVCaptureDevice, activation: Activation, liveWindow: LiveWindow) {
+    private func buildAndStartSession(device: AVCaptureDevice, activation: Activation) {
         guard let input = try? AVCaptureDeviceInput(device: device) else {
             reportDeviceLost(activation)
             return
@@ -114,6 +105,16 @@ final class CaptureDevicePipeline {
            session.canAddInput(audioInput) {
             session.addInput(audioInput)
         }
+
+        let videoOutput = AVCaptureVideoDataOutput()
+        guard session.canAddOutput(videoOutput) else {
+            session.commitConfiguration()
+            reportDeviceLost(activation)
+            return
+        }
+        videoOutput.videoSettings = nil
+        videoOutput.alwaysDiscardsLateVideoFrames = true
+        session.addOutput(videoOutput)
 
         let audioPreview = AVCaptureAudioPreviewOutput()
         audioPreview.volume = 0
@@ -137,6 +138,7 @@ final class CaptureDevicePipeline {
 
         currentDevice = device
         currentSession = session
+        videoDataOutput = videoOutput
         audioPreviewOutput = audioPreview
         self.audioDataOutput = monoAudioPreview == nil ? nil : audioDataOutput
         self.monoAudioPreview = monoAudioPreview
@@ -148,14 +150,33 @@ final class CaptureDevicePipeline {
         }
 
         applyAudioOutput(isActive: true)
-        present(session, activation: activation, liveWindow: liveWindow)
+        startDeliveringVideoFrames(from: videoOutput, activation: activation)
     }
 
-    private func present(_ session: AVCaptureSession, activation: Activation, liveWindow: LiveWindow) {
-        DispatchQueue.main.async { [weak self, weak liveWindow] in
+    private func startDeliveringVideoFrames(from output: AVCaptureVideoDataOutput, activation: Activation) {
+        output.setSampleBufferDelegate(self, queue: .main)
+        DispatchQueue.main.async { [weak self] in
             guard let self = self, self.isRequested(activation) else { return }
-            liveWindow?.showCapturePreview(session: session, channel: self.channel, presentationID: activation.presentationID)
+            self.videoPreview = (output, activation)
         }
+    }
+
+    func captureOutput(_ output: AVCaptureOutput,
+                       didOutput sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        guard let preview = videoPreview, preview.output === output,
+              isRequested(preview.activation),
+              CMSampleBufferGetImageBuffer(sampleBuffer) != nil,
+              let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true),
+              CFArrayGetCount(attachments) > 0,
+              let attachment = CFArrayGetValueAtIndex(attachments, 0) else { return }
+
+        // Live previews display the latest frame without waiting on its capture timestamp
+        let frameAttachments = Unmanaged<CFMutableDictionary>.fromOpaque(attachment).takeUnretainedValue()
+        CFDictionarySetValue(frameAttachments,
+                             Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                             Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+        onVideoFrame?(sampleBuffer, preview.activation)
     }
 
     private func reportDeviceLost(_ activation: Activation) {
@@ -167,9 +188,11 @@ final class CaptureDevicePipeline {
     }
 
     private func teardownCurrentSession() {
+        videoDataOutput?.setSampleBufferDelegate(nil, queue: nil)
         audioDataOutput?.setSampleBufferDelegate(nil, queue: nil)
         monoAudioPreview?.stop()
         currentDevice = nil
+        videoDataOutput = nil
         audioPreviewOutput = nil
         audioDataOutput = nil
         monoAudioPreview = nil

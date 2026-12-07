@@ -383,8 +383,8 @@ private final class CustomizationSettingsViewController: NSViewController, NSTex
 
     private let messageTextView = NSTextView()
     private let fontSizeField = NSTextField(string: "")
-    private let showTimeButton = settingsCheckbox(title: "Show the current time")
-    private let showSourceNameButton = settingsCheckbox(title: "Display the currently presented source's name on Live Window")
+    private let showTimeButton = settingsCheckbox(title: "Show current time")
+    private let showSourceNameButton = settingsCheckbox(title: "Display currently presented source's name on Live Window")
     private let showCustomTextButton = settingsCheckbox(title: "Customized text:")
     private let customTextField = NSTextField(string: "")
     private let positionPopup = NSPopUpButton()

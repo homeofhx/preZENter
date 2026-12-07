@@ -16,15 +16,17 @@ final class AppDelegate: NSObject {
     private var selectedSource: ContentSource?
     private let sourceDiscovery = ContentSourceDiscovery()
 
-    private var liveWindow: LiveWindow? {
-        didSet {
-            liveWindow?.onPresentationStatusChanged = { [weak self] isPresenting in
-                self?.updatePresentationStatus(isPresenting: isPresenting)
-            }
-            updatePresentationStatus(isPresenting: liveWindow?.isPresenting ?? false)
+    private lazy var presentationCoordinator: PresentationCoordinator = {
+        let coordinator = PresentationCoordinator()
+        coordinator.onSourceLost = { [weak self] source in
+            self?.handleSourceLost(source)
         }
-    }
-    private var presentationCoordinator: PresentationCoordinator?
+        coordinator.onPresentationStatusChanged = { [weak self] isPresenting in
+            self?.updatePresentationStatus(isPresenting: isPresenting)
+        }
+        return coordinator
+    }()
+    private var nextLiveWindowCascadePoint = NSPoint.zero
     private let systemSwitcher = SystemSwitcher()
     private let presenterTimer = PresenterTimer()
     private let menuBarShortcuts = MenuBarShortcuts()
@@ -141,16 +143,13 @@ private extension AppDelegate {
     func transitionToSource(_ source: ContentSource?) {
         selectedSource = source
         syncAllGridsToSelection()
-        setupLiveWindow()
-        liveWindow?.performTransition { [weak self] in
-            guard let self = self, self.selectedSource == source else { return }
-            self.liveWindow?.setPresentedSourceName(source.flatMap { self.catalog.presentationName(for: $0) })
-            if let source = source {
-                self.presentationCoordinator?.present(source)
-            } else {
-                self.presentationCoordinator?.stopAndShowIdle()
-            }
-        }
+        if source != nil && liveWindows.isEmpty { createLiveWindow() }
+
+        let title = source.flatMap { catalog.title(for: $0) } ?? ""
+        let presentationName = source.flatMap { catalog.presentationName(for: $0) }
+        liveContentIndicator.stringValue = title.isEmpty ? "Nothing" : AppDelegate.truncatedContentName(title)
+        menuBarShortcuts.updatePresentingIndicator(with: presentationName ?? "")
+        presentationCoordinator.transition(to: source, sourceName: presentationName)
     }
 
 }
@@ -189,8 +188,7 @@ extension AppDelegate {
     }
 
     @objc func menuBarScreenSwitcherHandler(_ sender: NSMenuItem) {
-        setupLiveWindow()
-        if let liveWindow = liveWindow?.window { systemSwitcher.moveLiveWindow(liveWindow, toScreenAt: sender.tag) }
+        if let liveWindow = liveWindowForDisplayMove() { systemSwitcher.moveLiveWindow(liveWindow, toScreenAt: sender.tag) }
     }
 
     @objc func menuBarAudioOutputDeviceHandler(_ sender: NSMenuItem) {
@@ -201,8 +199,12 @@ extension AppDelegate {
         stopPresenting(self)
     }
 
-    @objc func showLiveWindow(_ sender: Any?) {
-        guard let liveWindow = liveWindow?.window else { return }
+    @IBAction func newLiveWindow(_ sender: Any?) {
+        createLiveWindow()
+    }
+
+    @IBAction func showAllLiveWindows(_ sender: Any?) {
+        guard let frontmostWindow = frontmostLiveWindow else { return }
 
         if #available(macOS 14.0, *) {
             NSApp.activate()
@@ -210,8 +212,15 @@ extension AppDelegate {
             NSApp.activate(ignoringOtherApps: true)
         }
 
-        if liveWindow.isMiniaturized { liveWindow.deminiaturize(sender) }
-        liveWindow.makeKeyAndOrderFront(sender)
+        for liveWindow in liveWindows {
+            if liveWindow.isMiniaturized { liveWindow.deminiaturize(sender) }
+            liveWindow.orderFront(sender)
+        }
+        frontmostWindow.makeKeyAndOrderFront(sender)
+    }
+
+    @IBAction func closeAllLiveWindows(_ sender: Any?) {
+        for liveWindow in liveWindows { liveWindow.close() }
     }
 
     private func sourceFromMenu(_ item: NSMenuItem, kind: ContentSourceKind) -> ContentSource? {
@@ -225,21 +234,31 @@ private extension AppDelegate {
 
     // MARK: - Presentation UI
 
-    func setupLiveWindow() {
-        if liveWindow == nil {
-            let newLiveWindow = LiveWindow()
-            liveWindow = newLiveWindow
-            let coordinator = PresentationCoordinator(liveWindow: newLiveWindow)
-            coordinator.onSourceLost = { [weak self] source in
-                self?.handleSourceLost(source)
-            }
-            presentationCoordinator = coordinator
-        }
+    var liveWindows: [NSWindow] {
+        return presentationCoordinator.liveWindows.compactMap { $0.window }
+    }
 
-        let title = selectedSource.flatMap { catalog.title(for: $0) } ?? ""
-        let presentationName = selectedSource.flatMap { catalog.presentationName(for: $0) }
-        liveContentIndicator.stringValue = title.isEmpty ? "Nothing" : AppDelegate.truncatedContentName(title)
-        menuBarShortcuts.updatePresentingIndicator(with: presentationName ?? "")
+    var frontmostLiveWindow: NSWindow? {
+        let windows = liveWindows
+        return NSApp.orderedWindows.first { windows.contains($0) } ?? windows.last
+    }
+
+    @discardableResult
+    func createLiveWindow() -> NSWindow? {
+        let controller = LiveWindow()
+        guard let liveWindow = controller.window else { return nil }
+        let cascadePoint = liveWindows.isEmpty ? .zero : nextLiveWindowCascadePoint
+        nextLiveWindowCascadePoint = liveWindow.cascadeTopLeft(from: cascadePoint)
+        liveWindow.delegate = self
+        presentationCoordinator.addLiveWindow(controller)
+        controller.showWindow(nil)
+        return liveWindow
+    }
+
+    func liveWindowForDisplayMove() -> NSWindow? {
+        let liveWindow = frontmostLiveWindow ?? createLiveWindow()
+        if liveWindow?.isMiniaturized == true { liveWindow?.deminiaturize(nil) }
+        return liveWindow
     }
 
     func presentSettings() {
@@ -269,16 +288,14 @@ private extension AppDelegate {
             guard response == .alertFirstButtonReturn,
                   let self = self,
                   let screen = NSScreen.screens.first(where: { $0.displayID == displayID }) else { return }
-            self.setupLiveWindow()
-            if let liveWindow = self.liveWindow?.window { self.systemSwitcher.moveLiveWindow(liveWindow, to: screen) }
+            if let liveWindow = self.liveWindowForDisplayMove() { self.systemSwitcher.moveLiveWindow(liveWindow, to: screen) }
         }
     }
 
     func handleExternalDisplayConnected(_ displayID: CGDirectDisplayID) {
         guard let targetScreen = NSScreen.screens.first(where: { $0.displayID == displayID }) else { return }
         if ApplicationSettings.shared.automaticallyMovesLiveWindow {
-            setupLiveWindow()
-            if let liveWindow = liveWindow?.window {
+            if let liveWindow = liveWindowForDisplayMove() {
                 systemSwitcher.moveLiveWindowToFullScreen(liveWindow, to: targetScreen)
             }
         } else if ApplicationSettings.shared.promptsForExternalDisplay {
@@ -293,8 +310,8 @@ private extension AppDelegate {
     }
 
     static func truncatedContentName(_ name: String) -> String {
-        guard name.count > 45 else { return name }
-        return String(name.prefix(45)) + "..."
+        guard name.count > 50 else { return name }
+        return String(name.prefix(50)) + "..."
     }
 
 }
@@ -570,25 +587,36 @@ extension AppDelegate: NSApplicationDelegate {
         if let timer = contentAutoRefreshTimer { RunLoop.current.add(timer, forMode: .common) }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard presentationCoordinator.isPresenting else { return .terminateNow }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Do you really want to quit preZENter?"
+        alert.addButton(withTitle: "Quit!")
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         contentAutoRefreshTimer?.invalidate()
         deviceTimeRefreshTimer?.invalidate()
         presenterTimer.pauseTimer()
         appEnvironmentController.stop()
-        presentationCoordinator?.shutdown()
+        presentationCoordinator.shutdown()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        guard liveWindow?.window?.isMiniaturized == true else { return true }
-        showLiveWindow(sender)
+        guard liveWindows.contains(where: { $0.isMiniaturized }) else { return true }
+        showAllLiveWindows(sender)
         return false
     }
 
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
-        guard liveWindow?.window?.isMiniaturized == true else { return nil }
+        guard liveWindows.contains(where: { $0.isMiniaturized }) else { return nil }
 
         let menu = NSMenu()
-        let liveWindowItem = NSMenuItem(title: "Live Window", action: #selector(showLiveWindow(_:)), keyEquivalent: "")
+        let liveWindowItem = NSMenuItem(title: "Show all Live Windows", action: #selector(showAllLiveWindows(_:)), keyEquivalent: "")
         liveWindowItem.target = self
         menu.addItem(liveWindowItem)
         return menu
@@ -607,10 +635,16 @@ extension AppDelegate: NSMenuDelegate {
 
 extension AppDelegate: NSWindowDelegate {
 
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard sender === window else { return true }
+        NSApp.terminate(sender)
+        return false
+    }
+
     func windowWillClose(_ notification: Notification) {
         guard let closingWindow = notification.object as? NSWindow,
-              closingWindow === window else { return }
-        NSApp.terminate(self)
+              closingWindow !== window else { return }
+        presentationCoordinator.removeLiveWindow(closingWindow)
     }
 
 }

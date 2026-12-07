@@ -86,6 +86,7 @@ final class SystemSwitcher {
                                      moveID: UInt64,
                                      attemptsRemaining: Int) {
         guard displayMoveID == moveID,
+              window.isVisible,
               !window.styleMask.contains(.fullScreen) else { return }
         
         if window.screen?.displayID == targetDisplayID {
@@ -94,6 +95,7 @@ final class SystemSwitcher {
                 guard let self = self,
                       self.displayMoveID == moveID,
                       let window = window,
+                      window.isVisible,
                       window.screen?.displayID == targetDisplayID,
                       !window.styleMask.contains(.fullScreen) else { return }
                 window.toggleFullScreen(nil)

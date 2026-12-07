@@ -3,37 +3,27 @@ import AVFoundation
 
 final class LiveWindow: NSWindowController {
 
-    var onPresentationStatusChanged: ((Bool) -> Void)?
-
-    private(set) var isPresenting = false {
-        didSet {
-            if isPresenting != oldValue { onPresentationStatusChanged?(isPresenting) }
-        }
-    }
-
     private var imageView: NSImageView!
-    private var videoDevicePreview: CapturePreviewView!
-    private var iOSDevicePreview: CapturePreviewView!
+    private var capturePreview: CapturePreviewView!
     private var idleView: NSImageView!
     private var sourceNameLabel: NSTextField!
     private var fadeOverlay: NSView!
     private var presentedSourceName = ""
-    private var activePresentationID: UInt64 = 0
-    private var transitionID: UInt64 = 0
     private var idleScreenTimer: Timer?
     private var lifecycleObservers: [NSObjectProtocol] = []
     private var titleBarTrackingArea: NSTrackingArea?
-    private weak var titleBarTrackingView: NSView?
     private var usesSystemManagedFullScreenTitleBar = false
+    private weak var titleBarTrackingView: NSView?
 
     convenience init() {
         let liveWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1024, height: 576),
-                                  styleMask: [.titled, .resizable, .miniaturizable, .fullSizeContentView],
+                                  styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
                                   backing: .buffered,
                                   defer: false)
         liveWindow.title = "preZENter - Live Window"
         liveWindow.center()
         liveWindow.backgroundColor = .black
+        liveWindow.isReleasedWhenClosed = false
         self.init(window: liveWindow)
         setTitleBarVisible(false)
 
@@ -46,15 +36,10 @@ final class LiveWindow: NSWindowController {
         imageView.wantsLayer = true
         contentView.addSubview(imageView)
 
-        videoDevicePreview = CapturePreviewView(frame: contentView.bounds)
-        videoDevicePreview.autoresizingMask = [.width, .height]
-        videoDevicePreview.isHidden = true
-        contentView.addSubview(videoDevicePreview)
-
-        iOSDevicePreview = CapturePreviewView(frame: contentView.bounds)
-        iOSDevicePreview.autoresizingMask = [.width, .height]
-        iOSDevicePreview.isHidden = true
-        contentView.addSubview(iOSDevicePreview)
+        capturePreview = CapturePreviewView(frame: contentView.bounds)
+        capturePreview.autoresizingMask = [.width, .height]
+        capturePreview.isHidden = true
+        contentView.addSubview(capturePreview)
 
         idleView = NSImageView(frame: contentView.bounds)
         idleView.autoresizingMask = [.width, .height]
@@ -82,11 +67,7 @@ final class LiveWindow: NSWindowController {
         fadeOverlay.alphaValue = 0
         contentView.addSubview(fadeOverlay)
 
-        refreshIdleScreenContents()
         updateLiveWindowText()
-        idleView.isHidden = false
-        liveWindow.makeKeyAndOrderFront(nil)
-        updateTitleBarVisibilityForCurrentMouseLocation()
         registerLifecycleObservers()
     }
 
@@ -104,14 +85,19 @@ final class LiveWindow: NSWindowController {
         setTitleBarVisible(false)
     }
 
-    func beginPresentation(presentationID: UInt64) {
-        activePresentationID = presentationID
+    override func showWindow(_ sender: Any?) {
+        super.showWindow(sender)
+        updateTitleBarVisibilityForCurrentMouseLocation()
+    }
+
+    func clearContent() {
         hideIdleScreenTimer()
         idleView.isHidden = true
         imageView.image = nil
-        videoDevicePreview.isHidden = true
-        iOSDevicePreview.isHidden = true
-        updatePresentationStatus()
+        if !capturePreview.isHidden {
+            capturePreview.isHidden = true
+            capturePreview.clear()
+        }
     }
 
     func setPresentedSourceName(_ name: String?) {
@@ -119,83 +105,28 @@ final class LiveWindow: NSWindowController {
         updateLiveWindowText()
     }
 
-    func showImage(_ image: NSImage, presentationID: UInt64) {
-        guard presentationID == activePresentationID else { return }
+    func showImage(_ image: NSImage) {
         imageView.image = image
-        videoDevicePreview.isHidden = true
-        iOSDevicePreview.isHidden = true
-        updatePresentationStatus()
     }
 
-    func showCapturePreview(session: AVCaptureSession, channel: CapturePreviewChannel, presentationID: UInt64) {
-        guard presentationID == activePresentationID else { return }
-        let preview = capturePreview(for: channel)
-        let otherPreview = capturePreview(for: channel == .videoDevice ? .iOSDevice : .videoDevice)
-
-        imageView.image = nil
-        otherPreview.isHidden = true
-        if preview.previewLayer.session !== session {
-            preview.previewLayer.session = session
-            preview.previewLayer.videoGravity = .resizeAspect
-        }
-        preview.isHidden = false
-        updatePresentationStatus()
+    func showVideoFrame(_ sampleBuffer: CMSampleBuffer) {
+        capturePreview.isHidden = false
+        capturePreview.display(sampleBuffer)
     }
 
-    func hideCapturePreview(session: AVCaptureSession, channel: CapturePreviewChannel, presentationID: UInt64) {
-        guard presentationID == activePresentationID else { return }
-        let preview = capturePreview(for: channel)
-        guard preview.previewLayer.session === session else { return }
-        preview.isHidden = true
-        updatePresentationStatus()
-    }
-
-    func detachCapturePreview(session: AVCaptureSession, channel: CapturePreviewChannel) {
-        let preview = capturePreview(for: channel)
-        guard preview.previewLayer.session === session else { return }
-        preview.previewLayer.session = nil
-        preview.isHidden = true
-        updatePresentationStatus()
-    }
-
-    func showIdleScreen(presentationID: UInt64) {
-        guard presentationID == activePresentationID else { return }
-        imageView.image = nil
-        videoDevicePreview.isHidden = true
-        iOSDevicePreview.isHidden = true
+    func showIdleScreen() {
         refreshIdleScreenContents()
         idleView.isHidden = false
         updateIdleScreenTimerVisibility()
-        updatePresentationStatus()
     }
 
-    func performTransition(then switchContent: @escaping () -> Void) {
-        transitionID &+= 1
-        let currentTransitionID = transitionID
+    func cancelFadeAnimation() {
         fadeOverlay.layer?.removeAllAnimations()
+    }
 
-        let settings = ApplicationSettings.shared
-        let duration = settings.transitionDuration
-        guard settings.fadesBetweenContents, duration > 0 else {
-            fadeOverlay.alphaValue = 0
-            switchContent()
-            return
-        }
-
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = duration
-            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            fadeOverlay.animator().alphaValue = 1.0
-        }) { [weak self] in
-            guard let self = self,
-                  self.transitionID == currentTransitionID else { return }
-            switchContent()
-            NSAnimationContext.runAnimationGroup({ context in
-                context.duration = duration
-                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                self.fadeOverlay.animator().alphaValue = 0.0
-            })
-        }
+    func setFadeOpacity(_ opacity: CGFloat, animated: Bool = false) {
+        let overlay = animated ? fadeOverlay.animator() : fadeOverlay
+        overlay?.alphaValue = opacity
     }
 
     func refreshIdleScreenContents() {
@@ -203,20 +134,6 @@ final class LiveWindow: NSWindowController {
               size.width > 0,
               size.height > 0 else { return }
         idleView.image = IdleScreen.renderIdleScreenContents(for: size)
-    }
-
-    private func capturePreview(for channel: CapturePreviewChannel) -> CapturePreviewView {
-        switch channel {
-        case .videoDevice: return videoDevicePreview
-        case .iOSDevice: return iOSDevicePreview
-        }
-    }
-
-    private func updatePresentationStatus() {
-        let hasImage = imageView.image != nil
-        let hasVideoDevice = !videoDevicePreview.isHidden && videoDevicePreview.previewLayer.session != nil
-        let hasIOSDevice = !iOSDevicePreview.isHidden && iOSDevicePreview.previewLayer.session != nil
-        isPresenting = idleView.isHidden && (hasImage || hasVideoDevice || hasIOSDevice)
     }
 
     private func configureTitleBarTracking(contentView: NSView) {
@@ -370,12 +287,7 @@ final class LiveWindow: NSWindowController {
 
 private final class CapturePreviewView: NSView {
 
-    var previewLayer: AVCaptureVideoPreviewLayer {
-        guard let previewLayer = layer as? AVCaptureVideoPreviewLayer else {
-            fatalError("CapturePreviewView requires an AVCaptureVideoPreviewLayer")
-        }
-        return previewLayer
-    }
+    private let previewLayer = AVSampleBufferDisplayLayer()
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -387,7 +299,27 @@ private final class CapturePreviewView: NSView {
     }
 
     override func makeBackingLayer() -> CALayer {
-        return AVCaptureVideoPreviewLayer()
+        previewLayer.videoGravity = .resizeAspect
+        return previewLayer
+    }
+
+    func display(_ sampleBuffer: CMSampleBuffer) {
+        if #available(macOS 14.0, *) {
+            let renderer = previewLayer.sampleBufferRenderer
+            if renderer.status == .failed { renderer.flush() }
+            if renderer.isReadyForMoreMediaData { renderer.enqueue(sampleBuffer) }
+        } else {
+            if previewLayer.status == .failed { previewLayer.flush() }
+            if previewLayer.isReadyForMoreMediaData { previewLayer.enqueue(sampleBuffer) }
+        }
+    }
+
+    func clear() {
+        if #available(macOS 14.0, *) {
+            previewLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
+        } else {
+            previewLayer.flushAndRemoveImage()
+        }
     }
 
 }
