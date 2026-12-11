@@ -43,7 +43,12 @@ final class PermissionCoordinator {
         }
     }
 
-    private func ensureCaptureDevicePermissions(completion: @escaping (Bool) -> Void) {
+    var hasCameraPermission: Bool {
+        guard #available(macOS 10.14, *) else { return true }
+        return AVCaptureDevice.authorizationStatus(for: .video) == .authorized
+    }
+
+    func ensureCaptureDevicePermissions(completion: @escaping (Bool) -> Void) {
         ensureMediaPermission(.video, capability: .camera) { [weak self] cameraGranted in
             guard let self = self, cameraGranted else {
                 completion(false)

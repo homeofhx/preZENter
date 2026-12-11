@@ -1,4 +1,5 @@
 import Cocoa
+import UniformTypeIdentifiers
 
 final class SettingsWindowController: NSWindowController {
 
@@ -81,6 +82,14 @@ private final class SettingsTabViewController: NSTabViewController {
         onSelectionDidChange?()
     }
 
+    override func preferredContentSizeDidChange(for viewController: NSViewController) {
+        super.preferredContentSizeDidChange(for: viewController)
+        guard tabViewItems.indices.contains(selectedTabViewItemIndex),
+              tabViewItems[selectedTabViewItemIndex].viewController === viewController,
+              viewController.isViewLoaded, viewController.view.window?.isVisible == true else { return }
+        onSelectionDidChange?()
+    }
+
 }
 
 private final class GeneralSettingsViewController: NSViewController {
@@ -146,15 +155,19 @@ private final class PresentingSettingsViewController: NSViewController, NSTextFi
     private let fadeBetweenContentsButton = settingsCheckbox(title: "Fade to black for")
     private let transitionDurationField = NSTextField(string: "")
     private let resetTransitionButton = NSButton(title: "Reset to Default", target: nil, action: nil)
+    private let keepCaptureDevicesActiveButton = settingsCheckbox(title: "Keep all connected video capture devices and iOS device active")
+    private let keepCaptureDevicesActiveDescription = settingsDescription("This can consume more energy and power.")
     private let outputVolumeSlider = NSSlider()
     private let outputVolumeLabel = NSTextField(labelWithString: "100%")
     private let muteVideoDeviceButton = settingsCheckbox(title: "video capture devices")
     private let muteIOSDeviceButton = settingsCheckbox(title: "iOS devices")
     private let monoAudioButton = settingsCheckbox(title: "Mono audio output")
+    private weak var contentStack: NSStackView?
 
     override func loadView() {
         view = settingsContentView()
         let stack = settingsStack(in: view)
+        contentStack = stack
 
         stack.addArrangedSubview(settingsSectionTitle("Video"))
 
@@ -206,6 +219,12 @@ private final class PresentingSettingsViewController: NSViewController, NSTextFi
         resetTransitionButton.action = #selector(resetTransition(_:))
         transitionRow.addArrangedSubview(resetTransitionButton)
         stack.addArrangedSubview(transitionRow)
+
+        keepCaptureDevicesActiveButton.target = self
+        keepCaptureDevicesActiveButton.action = #selector(keepCaptureDevicesActiveChanged(_:))
+        keepCaptureDevicesActiveDescription.isHidden = !ApplicationSettings.shared.keepsCaptureDevicesActive
+        stack.addArrangedSubview(keepCaptureDevicesActiveButton)
+        stack.addArrangedSubview(keepCaptureDevicesActiveDescription)
 
         stack.addArrangedSubview(settingsSeparator())
         stack.addArrangedSubview(settingsSectionTitle("Audio"))
@@ -303,6 +322,12 @@ private final class PresentingSettingsViewController: NSViewController, NSTextFi
         transitionDurationField.stringValue = formattedDuration(ApplicationSettings.Defaults.transitionDuration)
     }
 
+    @objc private func keepCaptureDevicesActiveChanged(_ sender: NSButton) {
+        let keepsActive = sender.state == .on
+        updateKeepCaptureDevicesActiveDescription(keepsActive: keepsActive)
+        ApplicationSettings.shared.keepsCaptureDevicesActive = keepsActive
+    }
+
     @objc private func outputVolumeChanged(_ sender: NSSlider) {
         let volume = Int(sender.doubleValue.rounded())
         ApplicationSettings.shared.outputVolume = volume
@@ -328,12 +353,22 @@ private final class PresentingSettingsViewController: NSViewController, NSTextFi
         bringWindowToFrontButton.state = ApplicationSettings.shared.bringsSelectedApplicationWindowToFront ? .on : .off
         fadeBetweenContentsButton.state = ApplicationSettings.shared.fadesBetweenContents ? .on : .off
         transitionDurationField.stringValue = formattedDuration(ApplicationSettings.shared.transitionDuration)
+        let keepsCaptureDevicesActive = ApplicationSettings.shared.keepsCaptureDevicesActive
+        keepCaptureDevicesActiveButton.state = keepsCaptureDevicesActive ? .on : .off
+        updateKeepCaptureDevicesActiveDescription(keepsActive: keepsCaptureDevicesActive)
         outputVolumeSlider.integerValue = ApplicationSettings.shared.outputVolume
         outputVolumeLabel.stringValue = "\(ApplicationSettings.shared.outputVolume)%"
         muteVideoDeviceButton.state = ApplicationSettings.shared.mutesVideoDeviceAudio ? .on : .off
         muteIOSDeviceButton.state = ApplicationSettings.shared.mutesIOSDeviceAudio ? .on : .off
         monoAudioButton.state = ApplicationSettings.shared.usesMonoAudioOutput ? .on : .off
         updateTransitionAvailability()
+    }
+
+    private func updateKeepCaptureDevicesActiveDescription(keepsActive: Bool) {
+        guard keepCaptureDevicesActiveDescription.isHidden == keepsActive,
+              let stack = contentStack else { return }
+        keepCaptureDevicesActiveDescription.isHidden = !keepsActive
+        finalizeSettingsLayout(for: self, stack: stack)
     }
 
     private func updateAvailability() {
@@ -384,6 +419,7 @@ private final class CustomizationSettingsViewController: NSViewController, NSTex
     private let messageTextView = NSTextView()
     private let fontSizeField = NSTextField(string: "")
     private let showTimeButton = settingsCheckbox(title: "Show current time")
+    private let backgroundControls = IdleScreenBackgroundControls()
     private let showSourceNameButton = settingsCheckbox(title: "Display currently presented source's name on Live Window")
     private let showCustomTextButton = settingsCheckbox(title: "Customized text:")
     private let customTextField = NSTextField(string: "")
@@ -436,6 +472,13 @@ private final class CustomizationSettingsViewController: NSViewController, NSTex
         optionsRow.addArrangedSubview(showTimeButton)
         optionsRow.addArrangedSubview(NSButton(title: "Reset to Default", target: self, action: #selector(resetIdleScreenSettings(_:))))
         stack.addArrangedSubview(optionsRow)
+
+        stack.addArrangedSubview(settingsSeparator())
+        backgroundControls.add(to: stack)
+        backgroundControls.onModeChange = { [weak self, weak stack] in
+            guard let self = self, let stack = stack else { return }
+            finalizeSettingsLayout(for: self, stack: stack)
+        }
 
         stack.addArrangedSubview(settingsSeparator())
         stack.addArrangedSubview(settingsSectionTitle("Text on Live Window"))
@@ -566,6 +609,214 @@ private final class CustomizationSettingsViewController: NSViewController, NSTex
         let settings = LiveWindowTextSettings.shared
         positionPopup.selectItem(at: LiveWindowTextPosition.all.firstIndex(of: settings.position) ?? 3)
         liveWindowTextSizeField.stringValue = String(format: "%.0f", settings.fontSize)
+    }
+
+}
+
+private final class IdleScreenBackgroundControls: NSObject, NSTextFieldDelegate {
+
+    private let settings = IdleScreenBackgroundSettings.shared
+    private let modePopup = NSPopUpButton()
+    private let optionsRow = NSStackView()
+    private let firstColorWell = NSColorWell()
+    private let secondColorWell = NSColorWell()
+    private let angleLabel = NSTextField(labelWithString: "Angle:")
+    private let angleDial = NSSlider()
+    private let angleField = NSTextField(string: "")
+    private let imageButton = NSButton(title: "Choose image", target: nil, action: nil)
+    private let placementPopup = NSPopUpButton()
+    private let opacitySlider = NSSlider()
+    private let opacityField = NSTextField(string: "")
+
+    var onModeChange: (() -> Void)?
+
+    func add(to stack: NSStackView) {
+        let titleRow = NSStackView(views: [settingsSectionTitle("Idle Screen Background"), modePopup])
+        configureRow(titleRow)
+        modePopup.addItems(withTitles: IdleScreenBackgroundSettings.Mode.allCases.map { $0.rawValue })
+        modePopup.target = self
+        modePopup.action = #selector(modeChanged(_:))
+        modePopup.setAccessibilityLabel("Idle Screen Background")
+        stack.addArrangedSubview(titleRow)
+
+        configureRow(optionsRow)
+        for well in [firstColorWell, secondColorWell] {
+            well.target = self
+            well.action = #selector(colorChanged(_:))
+            if #available(macOS 14.0, *) { well.supportsAlpha = false }
+            well.widthAnchor.constraint(equalToConstant: 46).isActive = true
+            well.heightAnchor.constraint(equalToConstant: 25).isActive = true
+        }
+        secondColorWell.setAccessibilityLabel("Gradient color 2")
+
+        angleDial.sliderType = .circular
+        angleDial.minValue = 0
+        angleDial.maxValue = 360
+        angleDial.isContinuous = true
+        angleDial.target = self
+        angleDial.action = #selector(angleChanged(_:))
+        angleDial.setAccessibilityLabel("Gradient angle")
+        configureField(angleField, label: "Gradient angle in degrees")
+
+        imageButton.target = self
+        imageButton.action = #selector(imageButtonPressed(_:))
+        placementPopup.addItems(withTitles: IdleScreenBackgroundSettings.ImagePlacement.allCases.map { $0.rawValue })
+        placementPopup.target = self
+        placementPopup.action = #selector(placementChanged(_:))
+        placementPopup.setAccessibilityLabel("Image placement")
+        placementPopup.widthAnchor.constraint(greaterThanOrEqualToConstant: 86).isActive = true
+
+        opacitySlider.minValue = 0
+        opacitySlider.maxValue = 100
+        opacitySlider.isContinuous = true
+        opacitySlider.target = self
+        opacitySlider.action = #selector(opacityChanged(_:))
+        opacitySlider.setAccessibilityLabel("Background opacity")
+        opacitySlider.widthAnchor.constraint(equalToConstant: 110).isActive = true
+        configureField(opacityField, label: "Background opacity percentage")
+
+        let resetButton = NSButton(title: "Reset", target: self, action: #selector(reset(_:)))
+        let controls: [NSView] = [firstColorWell, secondColorWell, angleLabel, angleDial, angleField,
+                                  imageButton, placementPopup, NSTextField(labelWithString: "Opacity:"),
+                                  opacitySlider, opacityField, resetButton]
+        controls.forEach { optionsRow.addArrangedSubview($0) }
+        stack.addArrangedSubview(optionsRow)
+        reloadValues()
+    }
+
+    private func configureRow(_ row: NSStackView) {
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        row.detachesHiddenViews = true
+    }
+
+    private func configureField(_ field: NSTextField, label: String) {
+        field.delegate = self
+        field.alignment = .right
+        field.setAccessibilityLabel(label)
+        field.widthAnchor.constraint(equalToConstant: 54).isActive = true
+    }
+
+    private func reloadValues() {
+        modePopup.selectItem(withTitle: settings.mode.rawValue)
+        optionsRow.isHidden = settings.mode == .off
+        firstColorWell.isHidden = settings.mode != .color && settings.mode != .gradient
+        firstColorWell.color = settings.mode == .gradient ? settings.gradientStart : settings.color
+        firstColorWell.setAccessibilityLabel(settings.mode == .gradient ? "Gradient color 1" : "Background color")
+        secondColorWell.color = settings.gradientEnd
+        for control in [secondColorWell, angleLabel, angleDial, angleField] as [NSView] {
+            control.isHidden = settings.mode != .gradient
+        }
+        for control in [imageButton, placementPopup] as [NSControl] { control.isHidden = settings.mode != .image }
+        placementPopup.selectItem(withTitle: settings.imagePlacement.rawValue)
+        imageButton.title = settings.image == nil ? "Choose image" : "Remove image"
+        updateAngleControls()
+        updateOpacityControls()
+    }
+
+    private func updateAngleControls() {
+        angleDial.integerValue = settings.gradientAngle
+        angleField.stringValue = "\(settings.gradientAngle)°"
+    }
+
+    private func updateOpacityControls() {
+        opacitySlider.integerValue = settings.opacity
+        opacityField.stringValue = "\(settings.opacity)%"
+    }
+
+    func controlTextDidEndEditing(_ notification: Notification) {
+        guard let field = notification.object as? NSTextField else { return }
+        if field === angleField {
+            if let value = integer(from: field, suffix: "°") { settings.gradientAngle = value }
+            updateAngleControls()
+        } else if field === opacityField {
+            if let value = integer(from: field, suffix: "%") { settings.opacity = value }
+            updateOpacityControls()
+        }
+    }
+
+    private func integer(from field: NSTextField, suffix: String) -> Int? {
+        let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let number = text.hasSuffix(suffix) ? String(text.dropLast()) : text
+        return Int(number.trimmingCharacters(in: .whitespaces))
+    }
+
+    @objc private func modeChanged(_ sender: NSPopUpButton) {
+        guard let title = sender.titleOfSelectedItem, let mode = IdleScreenBackgroundSettings.Mode(rawValue: title) else { return }
+        sender.window?.makeFirstResponder(nil)
+        firstColorWell.deactivate()
+        secondColorWell.deactivate()
+        settings.mode = mode
+        reloadValues()
+        onModeChange?()
+    }
+
+    @objc private func colorChanged(_ sender: NSColorWell) {
+        if sender === secondColorWell {
+            settings.gradientEnd = sender.color
+        } else if settings.mode == .gradient {
+            settings.gradientStart = sender.color
+        } else {
+            settings.color = sender.color
+        }
+    }
+
+    @objc private func angleChanged(_ sender: NSSlider) {
+        let angle = sender.integerValue
+        if angleField.currentEditor() != nil { sender.window?.makeFirstResponder(nil) }
+        settings.gradientAngle = angle
+        updateAngleControls()
+    }
+
+    @objc private func opacityChanged(_ sender: NSSlider) {
+        let opacity = Int(sender.doubleValue.rounded())
+        if opacityField.currentEditor() != nil { sender.window?.makeFirstResponder(nil) }
+        settings.opacity = opacity
+        updateOpacityControls()
+    }
+
+    @objc private func placementChanged(_ sender: NSPopUpButton) {
+        guard let title = sender.titleOfSelectedItem,
+              let placement = IdleScreenBackgroundSettings.ImagePlacement(rawValue: title) else { return }
+        settings.imagePlacement = placement
+    }
+
+    @objc private func reset(_ sender: NSButton) {
+        sender.window?.makeFirstResponder(nil)
+        settings.resetAppearance()
+        reloadValues()
+    }
+
+    @objc private func imageButtonPressed(_ sender: NSButton) {
+        guard let window = sender.window else { return }
+        if settings.image != nil {
+            do {
+                try settings.removeImage()
+                reloadValues()
+            } catch {
+                NSAlert(error: error).beginSheetModal(for: window)
+            }
+            return
+        }
+
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        if #available(macOS 12.0, *) {
+            panel.allowedContentTypes = [.image]
+        } else {
+            panel.allowedFileTypes = ["public.image"]
+        }
+        panel.beginSheetModal(for: window) { [weak self, weak window] response in
+            guard response == .OK, let self = self, let url = panel.url else { return }
+            do {
+                try self.settings.importImage(from: url)
+                self.reloadValues()
+            } catch {
+                if let window = window { NSAlert(error: error).beginSheetModal(for: window) }
+            }
+        }
     }
 
 }

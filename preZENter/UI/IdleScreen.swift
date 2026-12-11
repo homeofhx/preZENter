@@ -1,56 +1,139 @@
 import Cocoa
 
-enum IdleScreen {
-    
-    static func renderIdleScreenContents(for size: NSSize) -> NSImage {
-        let message = IdleScreenSettings.shared.message
-        let fontSize = IdleScreenSettings.shared.messageFontSize
-        let showTime = IdleScreenSettings.shared.showTime
-        
-        let hPad: CGFloat = 48
-        let maxWidth = max(size.width - hPad * 2, 1)
-        
-        let canvas = NSImage(size: size)
-        canvas.lockFocus()
-        
+final class IdleScreen {
+
+    private var backgroundContrast: BackgroundContrast?
+
+    func invalidateBackground() {
+        backgroundContrast = nil
+    }
+
+    func renderIdleScreenContents(for size: NSSize, background: IdleScreenBackgroundSettings = .shared) -> NSImage {
+        let settings = IdleScreenSettings.shared
+        let fontSize = settings.messageFontSize
+        let horizontalPadding = min(48, (size.width - 1) / 2)
+        let textArea = NSSize(width: size.width - horizontalPadding * 2, height: size.height)
+        if backgroundContrast?.size != size { backgroundContrast = BackgroundContrast(size: size, background: background) }
+
         let centered = NSMutableParagraphStyle()
         centered.alignment = .center
         centered.lineBreakMode = .byWordWrapping
-        
-        let messageAttrs = NSAttributedString(string: message,
-                                              attributes: [.font: NSFont.systemFont(ofSize: fontSize, weight: .bold),
-                                                           .foregroundColor: NSColor.white,
-                                                           .paragraphStyle: centered])
-        let messageHeight = ceil(messageAttrs.boundingRect(with: NSSize(width: maxWidth, height: size.height),
-                                                           options: [.usesLineFragmentOrigin, .usesFontLeading]).height) + 5
-        
-        if showTime {
-            let timerFontSize = max(fontSize * 0.65, 24)
-            let timeAttributes = NSAttributedString(string: DateFormatter.hhmmss.string(from: Date()),
-                                                    attributes: [.font: NSFont
-                                                        .monospacedDigitSystemFont(ofSize: timerFontSize, weight: .regular),
-                                                                 .foregroundColor: NSColor.white.withAlphaComponent(0.75),
-                                                                 .paragraphStyle: centered])
-            let timeHeight = ceil(timeAttributes.boundingRect(with: NSSize(width: maxWidth, height: size.height),
-                                                              options: [.usesLineFragmentOrigin, .usesFontLeading]).height) + 5
-            
-            let gap = fontSize * 0.2
-            let totalHeight = messageHeight + gap + timeHeight
-            let blockStartY = (size.height - totalHeight) / 2
-            
-            messageAttrs.draw(with: NSRect(x: hPad, y: blockStartY + timeHeight + gap, width: maxWidth, height: messageHeight),
-                              options: [.usesLineFragmentOrigin, .usesFontLeading])
-            timeAttributes.draw(with: NSRect(x: hPad, y: blockStartY, width: maxWidth, height: timeHeight),
-                                options: [.usesLineFragmentOrigin, .usesFontLeading])
+
+        let message = TextBlock(settings.message, font: .systemFont(ofSize: fontSize, weight: .bold),
+                                paragraphStyle: centered, availableSize: textArea)
+        let canvas = NSImage(size: size)
+        canvas.lockFocus()
+        defer { canvas.unlockFocus() }
+        background.draw(in: NSRect(origin: .zero, size: size))
+
+        if settings.showTime {
+            let font = NSFont.monospacedDigitSystemFont(ofSize: max(fontSize * 0.65, 24), weight: .regular)
+            let time = TextBlock(DateFormatter.hhmmss.string(from: Date()), font: font,
+                                 paragraphStyle: centered, availableSize: textArea)
+            let messageOffset = time.height + fontSize * 0.2
+            let bottom = (size.height - message.height - messageOffset) / 2
+            draw(message, at: bottom + messageOffset, x: horizontalPadding, width: textArea.width)
+            draw(time, at: bottom, x: horizontalPadding, width: textArea.width)
         } else {
-            messageAttrs.draw(with: NSRect(x: hPad, y: (size.height - messageHeight) / 2, width: maxWidth, height: messageHeight),
-                              options: [.usesLineFragmentOrigin, .usesFontLeading])
+            draw(message, at: (size.height - message.height) / 2, x: horizontalPadding, width: textArea.width)
         }
-        
-        canvas.unlockFocus()
+
         return canvas
     }
-    
+
+    private struct TextBlock {
+        static let drawingOptions: NSString.DrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
+        let text: NSMutableAttributedString
+        let width: CGFloat
+        let height: CGFloat
+
+        init(_ string: String, font: NSFont, paragraphStyle: NSParagraphStyle, availableSize: NSSize) {
+            text = NSMutableAttributedString(string: string, attributes: [.font: font, .paragraphStyle: paragraphStyle])
+            let measuredSize = text.boundingRect(with: availableSize, options: TextBlock.drawingOptions).size
+            width = min(ceil(measuredSize.width), availableSize.width)
+            height = ceil(measuredSize.height) + 5
+        }
+    }
+
+    private func draw(_ block: TextBlock, at y: CGFloat, x: CGFloat, width: CGFloat) {
+        let drawingRect = NSRect(x: x, y: y, width: width, height: block.height)
+        let textRect = NSRect(x: drawingRect.midX - block.width / 2, y: y, width: block.width, height: block.height)
+        let attributes = backgroundContrast?.textAttributes(in: textRect) ?? [.foregroundColor: NSColor.white]
+        block.text.addAttributes(attributes, range: NSRange(location: 0, length: block.text.length))
+        block.text.draw(with: drawingRect, options: TextBlock.drawingOptions)
+    }
+
+    private struct BackgroundContrast {
+        let size: NSSize
+        private let samples: [Double]
+        private static let gridSize = 48
+        // Contrast ratio uses linear values rather than encoded sRGB
+        private static let linearValues: [Double] = (0...255).map {
+            let channel = Double($0) / 255
+            return channel <= 0.04045 ? channel / 12.92 : pow((channel + 0.055) / 1.055, 2.4)
+        }
+
+        init?(size: NSSize, background: IdleScreenBackgroundSettings) {
+            self.size = size
+            let grid = BackgroundContrast.gridSize
+            guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+                  let context = CGContext(data: nil, width: grid, height: grid, bitsPerComponent: 8,
+                                          bytesPerRow: grid * 4, space: colorSpace,
+                                          bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+                  let pixels = context.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+
+            context.scaleBy(x: CGFloat(grid) / size.width, y: CGFloat(grid) / size.height)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+            background.draw(in: NSRect(origin: .zero, size: size))
+            NSGraphicsContext.restoreGraphicsState()
+
+            let linear = BackgroundContrast.linearValues
+            samples = (0..<(grid * grid)).map {
+                let offset = $0 * 4
+                return 0.2126 * linear[Int(pixels[offset])] + 0.7152 * linear[Int(pixels[offset + 1])]
+                     + 0.0722 * linear[Int(pixels[offset + 2])]
+            }
+        }
+
+        func textAttributes(in rect: NSRect) -> [NSAttributedString.Key: Any] {
+            let grid = BackgroundContrast.gridSize
+            let left = sampleIndex(rect.minX / size.width)
+            let right = sampleIndex(rect.maxX / size.width)
+            let top = sampleIndex(1 - rect.maxY / size.height)
+            let bottom = sampleIndex(1 - rect.minY / size.height)
+            var minimum = 1.0
+            var maximum = 0.0
+            var total = 0.0
+
+            for row in top...bottom {
+                for column in left...right {
+                    let luminance = samples[row * grid + column]
+                    minimum = min(minimum, luminance)
+                    maximum = max(maximum, luminance)
+                    total += luminance
+                }
+            }
+
+            let average = total / Double((right - left + 1) * (bottom - top + 1))
+            let usesBlack = (average + 0.05) / 0.05 >= 1.05 / (average + 0.05)
+            let weakestContrast = usesBlack ? (minimum + 0.05) / 0.05 : 1.05 / (maximum + 0.05)
+            var attributes: [NSAttributedString.Key: Any] = [.foregroundColor: usesBlack ? NSColor.black : NSColor.white]
+            if weakestContrast < 4.5 {
+                // Keep the glyphs legible over mixed light and dark areas
+                attributes[.strokeColor] = usesBlack ? NSColor.white : NSColor.black
+                attributes[.strokeWidth] = -3
+            }
+
+            return attributes
+        }
+
+        private func sampleIndex(_ fraction: CGFloat) -> Int {
+            let grid = BackgroundContrast.gridSize
+            return min(grid - 1, max(0, Int(fraction * CGFloat(grid))))
+        }
+    }
+
 }
 
 // MARK: - Idle Screen settings

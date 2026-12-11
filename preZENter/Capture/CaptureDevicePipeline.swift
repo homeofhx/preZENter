@@ -15,12 +15,13 @@ final class CaptureDevicePipeline: NSObject, AVCaptureVideoDataOutputSampleBuffe
     private let stateLock = NSLock()
 
     private var requestedActivation: Activation?
-    private var currentDevice: AVCaptureDevice?
-    private var currentSession: AVCaptureSession?
-    private var videoDataOutput: AVCaptureVideoDataOutput?
-    private var audioPreviewOutput: AVCaptureAudioPreviewOutput?
-    private var audioDataOutput: AVCaptureAudioDataOutput?
-    private var monoAudioPreview: MonoAudioPreview?
+    private var requestedWarmDeviceIDs = Set<String>()
+
+    // Accessed on the session queue.
+    private var sessions: [String: DeviceCaptureSession] = [:]
+    private var presentingActivation: Activation?
+    private var lastActivatedDeviceID: String?
+    private var keepsDevicesActive = false
     private var outputVolume: Float = 1
     private var isAudioMuted = false
     private var usesMonoAudioOutput = false
@@ -35,43 +36,72 @@ final class CaptureDevicePipeline: NSObject, AVCaptureVideoDataOutputSampleBuffe
 
     func activate(uniqueID: String, presentationID: UInt64) {
         let activation = Activation(uniqueID: uniqueID, presentationID: presentationID)
-        setRequestedActivation(activation)
+        replaceRequestedActivation(with: activation)
 
         sessionQueue.async { [weak self] in
             guard let self = self, self.isRequested(activation) else { return }
 
-            if let output = self.videoDataOutput,
-               self.currentDevice?.uniqueID == uniqueID {
-                self.applyAudioOutput(isActive: true)
-                self.startDeliveringVideoFrames(from: output, activation: activation)
-                return
+            if !self.keepsDevicesActive, let previousDeviceID = self.lastActivatedDeviceID,
+               previousDeviceID != uniqueID {
+                self.sessions.removeValue(forKey: previousDeviceID)?.stop()
             }
-
-            self.teardownCurrentSession()
-            guard self.isRequested(activation) else { return }
-            guard let device = AVCaptureDevice(uniqueID: uniqueID) else {
+            self.lastActivatedDeviceID = uniqueID
+            guard let session = self.runningSession(for: uniqueID) else {
                 self.reportDeviceLost(activation)
                 return
             }
-            self.buildAndStartSession(device: device, activation: activation)
+            self.startPresenting(session, activation: activation)
+        }
+    }
+
+    func updateConnectedDevices(_ connectedDeviceIDs: Set<String>, keepsActive: Bool) {
+        stateLock.lock()
+        requestedWarmDeviceIDs = keepsActive ? connectedDeviceIDs : []
+        stateLock.unlock()
+
+        sessionQueue.async { [weak self] in
+            guard let self = self else { return }
+            if self.keepsDevicesActive && !keepsActive { self.lastActivatedDeviceID = self.currentActivation()?.uniqueID }
+            self.keepsDevicesActive = keepsActive
+
+            for uniqueID in self.sessions.keys
+                where !connectedDeviceIDs.contains(uniqueID) || (!keepsActive && uniqueID != self.lastActivatedDeviceID) {
+                self.sessions.removeValue(forKey: uniqueID)?.stop()
+            }
+            guard keepsActive else { return }
+
+            for uniqueID in connectedDeviceIDs where self.sessions[uniqueID]?.isRunning != true {
+                guard self.needsRunningSession(for: uniqueID),
+                      let session = self.runningSession(for: uniqueID) else { continue }
+                if let activation = self.presentingActivation, activation.uniqueID == uniqueID {
+                    self.startPresenting(session, activation: activation)
+                }
+            }
         }
     }
 
     func deactivate() {
         videoPreview = nil
-        guard replaceRequestedActivation(with: nil) != nil else { return }
+        guard let activation = replaceRequestedActivation(with: nil) else { return }
 
         sessionQueue.async { [weak self] in
-            guard let self = self else { return }
-            self.applyAudioOutput(isActive: false)
-            self.videoDataOutput?.setSampleBufferDelegate(nil, queue: nil)
+            guard let self = self, self.presentingActivation == activation else { return }
+            self.presentingActivation = nil
+            self.sessions[activation.uniqueID]?.stopPresenting()
         }
     }
 
     func shutdown() {
         videoPreview = nil
-        setRequestedActivation(nil)
-        sessionQueue.async { self.teardownCurrentSession() }
+        stateLock.lock()
+        requestedActivation = nil
+        requestedWarmDeviceIDs.removeAll()
+        stateLock.unlock()
+        sessionQueue.async {
+            self.presentingActivation = nil
+            self.sessions.values.forEach { $0.stop() }
+            self.sessions.removeAll()
+        }
     }
 
     func updateAudioConfiguration(volume: Float, isMuted: Bool, usesMonoOutput: Bool) {
@@ -80,80 +110,32 @@ final class CaptureDevicePipeline: NSObject, AVCaptureVideoDataOutputSampleBuffe
             self.outputVolume = max(0, min(volume, 1))
             self.isAudioMuted = isMuted
             self.usesMonoAudioOutput = usesMonoOutput
-            self.applyAudioOutput(isActive: self.hasRequestedActivation())
+            if let activation = self.presentingActivation, self.isRequested(activation),
+               let session = self.sessions[activation.uniqueID] {
+                self.applyAudioOutput(to: session)
+            }
         }
     }
 
-    private func buildAndStartSession(device: AVCaptureDevice, activation: Activation) {
-        guard let input = try? AVCaptureDeviceInput(device: device) else {
-            reportDeviceLost(activation)
-            return
+    private func runningSession(for uniqueID: String) -> DeviceCaptureSession? {
+        if let session = sessions[uniqueID], session.isRunning { return session }
+        sessions.removeValue(forKey: uniqueID)?.stop()
+        guard let device = AVCaptureDevice(uniqueID: uniqueID), device.isConnected,
+              let session = DeviceCaptureSession(device: device), needsRunningSession(for: uniqueID) else { return nil }
+        session.start()
+        guard session.isRunning else {
+            session.stop()
+            return nil
         }
-
-        let session = AVCaptureSession()
-        session.beginConfiguration()
-        guard session.canAddInput(input) else {
-            session.commitConfiguration()
-            reportDeviceLost(activation)
-            return
-        }
-        session.addInput(input)
-
-        if !device.hasMediaType(.muxed),
-           let audioDevice = CaptureDeviceDiscovery.matchingAudioDevice(for: device),
-           let audioInput = try? AVCaptureDeviceInput(device: audioDevice),
-           session.canAddInput(audioInput) {
-            session.addInput(audioInput)
-        }
-
-        let videoOutput = AVCaptureVideoDataOutput()
-        guard session.canAddOutput(videoOutput) else {
-            session.commitConfiguration()
-            reportDeviceLost(activation)
-            return
-        }
-        videoOutput.videoSettings = nil
-        videoOutput.alwaysDiscardsLateVideoFrames = true
-        session.addOutput(videoOutput)
-
-        let audioPreview = AVCaptureAudioPreviewOutput()
-        audioPreview.volume = 0
-        if session.canAddOutput(audioPreview) { session.addOutput(audioPreview) }
-
-        let audioDataOutput = AVCaptureAudioDataOutput()
-        var monoAudioPreview: MonoAudioPreview?
-        if session.canAddOutput(audioDataOutput) {
-            session.addOutput(audioDataOutput)
-            let preview = MonoAudioPreview()
-            preview.attach(to: audioDataOutput)
-            monoAudioPreview = preview
-        }
-        if device.supportsSessionPreset(.high) { session.sessionPreset = .high }
-        session.commitConfiguration()
-
-        guard isRequested(activation) else {
-            teardown(session: session)
-            return
-        }
-
-        currentDevice = device
-        currentSession = session
-        videoDataOutput = videoOutput
-        audioPreviewOutput = audioPreview
-        self.audioDataOutput = monoAudioPreview == nil ? nil : audioDataOutput
-        self.monoAudioPreview = monoAudioPreview
-        session.startRunning()
-
-        guard isRequested(activation) else {
-            applyAudioOutput(isActive: false)
-            return
-        }
-
-        applyAudioOutput(isActive: true)
-        startDeliveringVideoFrames(from: videoOutput, activation: activation)
+        sessions[uniqueID] = session
+        return session
     }
 
-    private func startDeliveringVideoFrames(from output: AVCaptureVideoDataOutput, activation: Activation) {
+    private func startPresenting(_ session: DeviceCaptureSession, activation: Activation) {
+        guard isRequested(activation) else { return }
+        presentingActivation = activation
+        applyAudioOutput(to: session)
+        let output = session.videoDataOutput
         output.setSampleBufferDelegate(self, queue: .main)
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.isRequested(activation) else { return }
@@ -182,39 +164,12 @@ final class CaptureDevicePipeline: NSObject, AVCaptureVideoDataOutputSampleBuffe
     private func reportDeviceLost(_ activation: Activation) {
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.isRequested(activation) else { return }
-            self.setRequestedActivation(nil)
+            self.deactivate()
             self.onDeviceLost?(activation)
         }
     }
 
-    private func teardownCurrentSession() {
-        videoDataOutput?.setSampleBufferDelegate(nil, queue: nil)
-        audioDataOutput?.setSampleBufferDelegate(nil, queue: nil)
-        monoAudioPreview?.stop()
-        currentDevice = nil
-        videoDataOutput = nil
-        audioPreviewOutput = nil
-        audioDataOutput = nil
-        monoAudioPreview = nil
-        guard let session = currentSession else { return }
-        currentSession = nil
-        teardown(session: session)
-    }
-
-    private func teardown(session: AVCaptureSession) {
-        session.stopRunning()
-        session.beginConfiguration()
-        session.inputs.forEach { session.removeInput($0) }
-        session.outputs.forEach { session.removeOutput($0) }
-        session.commitConfiguration()
-    }
-
-    private func setRequestedActivation(_ activation: Activation?) {
-        stateLock.lock()
-        requestedActivation = activation
-        stateLock.unlock()
-    }
-
+    @discardableResult
     private func replaceRequestedActivation(with activation: Activation?) -> Activation? {
         stateLock.lock()
         let oldActivation = requestedActivation
@@ -224,24 +179,100 @@ final class CaptureDevicePipeline: NSObject, AVCaptureVideoDataOutputSampleBuffe
     }
 
     private func isRequested(_ activation: Activation) -> Bool {
-        stateLock.lock()
-        let isCurrent = requestedActivation == activation
-        stateLock.unlock()
-        return isCurrent
+        return currentActivation() == activation
     }
 
-    private func hasRequestedActivation() -> Bool {
+    private func currentActivation() -> Activation? {
         stateLock.lock()
-        let hasActivation = requestedActivation != nil
-        stateLock.unlock()
-        return hasActivation
+        defer { stateLock.unlock() }
+        return requestedActivation
     }
 
-    private func applyAudioOutput(isActive: Bool) {
-        let audibleVolume = isActive && !isAudioMuted ? outputVolume : 0
-        let canRenderMono = usesMonoAudioOutput && monoAudioPreview != nil
-        audioPreviewOutput?.volume = canRenderMono ? 0 : audibleVolume
-        monoAudioPreview?.configure(isActive: canRenderMono && audibleVolume > 0, volume: audibleVolume)
+    private func needsRunningSession(for uniqueID: String) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return requestedActivation?.uniqueID == uniqueID || requestedWarmDeviceIDs.contains(uniqueID)
+    }
+
+    private func applyAudioOutput(to session: DeviceCaptureSession) {
+        session.setAudioOutput(volume: isAudioMuted ? 0 : outputVolume, usesMonoOutput: usesMonoAudioOutput)
+    }
+
+}
+
+private final class DeviceCaptureSession {
+
+    let videoDataOutput = AVCaptureVideoDataOutput()
+    var isRunning: Bool { return device.isConnected && session.isRunning }
+
+    private let device: AVCaptureDevice
+    private let session = AVCaptureSession()
+    private let audioPreviewOutput = AVCaptureAudioPreviewOutput()
+    private let audioDataOutput = AVCaptureAudioDataOutput()
+    private var monoAudioPreview: MonoAudioPreview?
+    private var playsMonoAudio = false
+
+    init?(device: AVCaptureDevice) {
+        self.device = device
+        guard let input = try? AVCaptureDeviceInput(device: device) else { return nil }
+
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        guard session.canAddInput(input) else { return nil }
+        session.addInput(input)
+
+        if !device.hasMediaType(.muxed),
+           let audioDevice = CaptureDeviceDiscovery.matchingAudioDevice(for: device),
+           let audioInput = try? AVCaptureDeviceInput(device: audioDevice),
+           session.canAddInput(audioInput) {
+            session.addInput(audioInput)
+        }
+
+        guard session.canAddOutput(videoDataOutput) else { return nil }
+        videoDataOutput.videoSettings = nil
+        videoDataOutput.alwaysDiscardsLateVideoFrames = true
+        session.addOutput(videoDataOutput)
+
+        audioPreviewOutput.volume = 0
+        if session.canAddOutput(audioPreviewOutput) { session.addOutput(audioPreviewOutput) }
+        if session.canAddOutput(audioDataOutput) {
+            session.addOutput(audioDataOutput)
+            monoAudioPreview = MonoAudioPreview()
+        }
+        if device.supportsSessionPreset(.high) { session.sessionPreset = .high }
+    }
+
+    func start() {
+        session.startRunning()
+    }
+
+    func stopPresenting() {
+        videoDataOutput.setSampleBufferDelegate(nil, queue: nil)
+        setAudioOutput(volume: 0, usesMonoOutput: false)
+    }
+
+    func stop() {
+        stopPresenting()
+        session.stopRunning()
+        session.beginConfiguration()
+        session.inputs.forEach { session.removeInput($0) }
+        session.outputs.forEach { session.removeOutput($0) }
+        session.commitConfiguration()
+    }
+
+    func setAudioOutput(volume: Float, usesMonoOutput: Bool) {
+        let rendersMonoAudio = usesMonoOutput && monoAudioPreview != nil
+        audioPreviewOutput.volume = rendersMonoAudio ? 0 : volume
+        let shouldPlayMonoAudio = rendersMonoAudio && volume > 0
+        if shouldPlayMonoAudio != playsMonoAudio {
+            if shouldPlayMonoAudio {
+                monoAudioPreview?.attach(to: audioDataOutput)
+            } else {
+                audioDataOutput.setSampleBufferDelegate(nil, queue: nil)
+            }
+            playsMonoAudio = shouldPlayMonoAudio
+        }
+        monoAudioPreview?.configure(isActive: shouldPlayMonoAudio, volume: volume)
     }
 
 }
@@ -273,13 +304,6 @@ private final class MonoAudioPreview: NSObject, AVCaptureAudioDataOutputSampleBu
             self.volume = volume
             self.player.volume = volume
             if !isActive { self.stopPlayback() }
-        }
-    }
-
-    func stop() {
-        queue.async { [weak self] in
-            self?.isActive = false
-            self?.stopPlayback()
         }
     }
 

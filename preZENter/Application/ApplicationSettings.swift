@@ -20,6 +20,7 @@ final class ApplicationSettings {
         static let bringsSelectedApplicationWindowToFront = "bringsSelectedApplicationWindowToFront"
         static let fadesBetweenContents = "fadesBetweenContents"
         static let transitionDuration = "transitionDuration"
+        static let keepsCaptureDevicesActive = "keepsCaptureDevicesActive"
         static let outputVolume = "outputVolume"
         static let mutesVideoDeviceAudio = "mutesVideoDeviceAudio"
         static let mutesIOSDeviceAudio = "mutesIOSDeviceAudio"
@@ -39,6 +40,7 @@ final class ApplicationSettings {
                                      Key.bringsSelectedApplicationWindowToFront: true,
                                      Key.fadesBetweenContents: true,
                                      Key.transitionDuration: Defaults.transitionDuration,
+                                     Key.keepsCaptureDevicesActive: false,
                                      Key.outputVolume: Defaults.outputVolume,
                                      Key.mutesVideoDeviceAudio: false,
                                      Key.mutesIOSDeviceAudio: false,
@@ -113,6 +115,11 @@ final class ApplicationSettings {
         }
     }
 
+    var keepsCaptureDevicesActive: Bool {
+        get { return defaults.bool(forKey: Key.keepsCaptureDevicesActive) }
+        set { set(newValue, forKey: Key.keepsCaptureDevicesActive, notification: .captureDeviceActivityDidChange) }
+    }
+
     var outputVolume: Int {
         get { return max(0, min(defaults.integer(forKey: Key.outputVolume), 100)) }
         set {
@@ -159,6 +166,7 @@ final class ApplicationSettings {
 extension Notification.Name {
     static let generalSettingsDidChange = Notification.Name("generalSettingsDidChange")
     static let captureSettingsDidChange = Notification.Name("captureSettingsDidChange")
+    static let captureDeviceActivityDidChange = Notification.Name("captureDeviceActivityDidChange")
     static let presentingSettingsDidChange = Notification.Name("presentingSettingsDidChange")
     static let audioSettingsDidChange = Notification.Name("audioSettingsDidChange")
 }

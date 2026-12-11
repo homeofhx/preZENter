@@ -5,6 +5,12 @@ import CoreGraphics
 @NSApplicationMain
 final class AppDelegate: NSObject {
 
+    private enum BackgroundCapturePermissionRequest {
+        case notRequested
+        case requesting
+        case finished
+    }
+
     @IBOutlet private weak var window: NSWindow!
     @IBOutlet private weak var liveContentIndicator: NSTextField!
     @IBOutlet private weak var presentationStatusIndicator: NSButton!
@@ -14,6 +20,8 @@ final class AppDelegate: NSObject {
 
     private var catalog = ContentSourceCatalog()
     private var selectedSource: ContentSource?
+    private var recentlyPresentedSources: [(source: ContentSource, title: String)] = []
+    private static let recentSourceLimit = 4
     private let sourceDiscovery = ContentSourceDiscovery()
 
     private lazy var presentationCoordinator: PresentationCoordinator = {
@@ -21,8 +29,10 @@ final class AppDelegate: NSObject {
         coordinator.onSourceLost = { [weak self] source in
             self?.handleSourceLost(source)
         }
-        coordinator.onPresentationStatusChanged = { [weak self] isPresenting in
-            self?.updatePresentationStatus(isPresenting: isPresenting)
+        coordinator.onPresentedSourceChanged = { [weak self] source in
+            guard let self = self else { return }
+            self.updatePresentationStatus(isPresenting: source != nil)
+            if let source = source { self.recordRecentlyPresentedSource(source) }
         }
         return coordinator
     }()
@@ -32,6 +42,7 @@ final class AppDelegate: NSObject {
     private let menuBarShortcuts = MenuBarShortcuts()
     private let appEnvironmentController = AppEnvironmentController()
     private let permissionCoordinator = PermissionCoordinator()
+    private var backgroundCapturePermissionRequest = BackgroundCapturePermissionRequest.notRequested
     private lazy var settingsWindowController = SettingsWindowController()
     private var isTimerRunning = false
     private var deviceTimeRefreshTimer: Timer?
@@ -106,7 +117,33 @@ private extension AppDelegate {
             refreshAllGrids()
         }
 
+        updateConnectedCaptureDeviceActivity()
         if let source = sourceBeforeRefresh, !catalog.contains(source) { handleSourceLost(source) }
+    }
+
+    @objc func captureDeviceActivitySettingChanged(_ notification: Notification) {
+        if !ApplicationSettings.shared.keepsCaptureDevicesActive,
+           backgroundCapturePermissionRequest == .finished {
+            backgroundCapturePermissionRequest = .notRequested
+        }
+        updateConnectedCaptureDeviceActivity()
+    }
+
+    func updateConnectedCaptureDeviceActivity() {
+        let keepsActive = ApplicationSettings.shared.keepsCaptureDevicesActive
+        let canKeepActive = keepsActive && backgroundCapturePermissionRequest == .finished
+            && permissionCoordinator.hasCameraPermission
+        presentationCoordinator.updateConnectedCaptureDevices(in: catalog, keepsActive: canKeepActive)
+
+        guard keepsActive, backgroundCapturePermissionRequest == .notRequested,
+              !catalog.videoDevices.isEmpty || !catalog.iOSDevices.isEmpty else { return }
+
+        backgroundCapturePermissionRequest = .requesting
+        permissionCoordinator.ensureCaptureDevicePermissions { [weak self] _ in
+            guard let self = self else { return }
+            self.backgroundCapturePermissionRequest = ApplicationSettings.shared.keepsCaptureDevicesActive ? .finished : .notRequested
+            self.updateConnectedCaptureDeviceActivity()
+        }
     }
 
 }
@@ -164,6 +201,20 @@ extension AppDelegate {
 
     @objc func menuBarWindowHandler(_ sender: NSMenuItem) {
         guard let source = sourceFromMenu(sender, kind: .applicationWindow) else { return }
+        selectSourceFromMenu(source)
+    }
+
+    @objc func menuBarRecentContentHandler(_ sender: NSMenuItem) {
+        guard let source = sender.representedObject as? ContentSource, catalog.contains(source) else { return }
+        selectSourceFromMenu(source)
+    }
+
+    private func selectSourceFromMenu(_ source: ContentSource) {
+        guard source.kind == .applicationWindow else {
+            selectSource(source)
+            return
+        }
+
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             if #available(macOS 14.0, *) {
@@ -319,6 +370,13 @@ private extension AppDelegate {
 private extension AppDelegate {
 
     // MARK: - Content menus
+
+    func recordRecentlyPresentedSource(_ source: ContentSource) {
+        guard let title = catalog.title(for: source) else { return }
+        recentlyPresentedSources.removeAll { $0.source == source }
+        recentlyPresentedSources.insert((source, title), at: 0)
+        if recentlyPresentedSources.count > AppDelegate.recentSourceLimit { recentlyPresentedSources.removeLast() }
+    }
 
     func refreshMenuBarItems() {
         updateSubMenuItems(menuBarShortcuts.windowSubMenu,
@@ -553,6 +611,11 @@ extension AppDelegate: NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         window.delegate = self
+        permissionCoordinator.presentingWindow = window
+        NotificationCenter.default.addObserver(self,
+                                               selector: #selector(captureDeviceActivitySettingChanged(_:)),
+                                               name: .captureDeviceActivityDidChange,
+                                               object: ApplicationSettings.shared)
         presentationStatusIndicator.isEnabled = false
         (presentationStatusIndicator.cell as? NSButtonCell)?.imageDimsWhenDisabled = false
         updatePresentationStatus(isPresenting: false)
@@ -567,7 +630,6 @@ extension AppDelegate: NSApplicationDelegate {
             self?.handleExternalDisplayConnected(displayID)
         }
         appEnvironmentController.start()
-        permissionCoordinator.presentingWindow = window
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.permissionCoordinator.ensureScreenCapturePermission { [weak self] granted in
@@ -599,6 +661,7 @@ extension AppDelegate: NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        NotificationCenter.default.removeObserver(self, name: .captureDeviceActivityDidChange, object: ApplicationSettings.shared)
         contentAutoRefreshTimer?.invalidate()
         deviceTimeRefreshTimer?.invalidate()
         presenterTimer.pauseTimer()
@@ -628,6 +691,11 @@ extension AppDelegate: NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         refreshMenuBarItems()
+        let recentItems = recentlyPresentedSources.map { entry in
+            let currentTitle = catalog.title(for: entry.source)
+            return (source: entry.source, title: currentTitle ?? entry.title, isAvailable: currentTitle != nil)
+        }
+        menuBarShortcuts.updateRecentContents(recentItems, target: self)
         menuBarShortcuts.toggleMenuItem?.title = isTimerRunning ? "Pause Timer" : (presenterTimer.totalSeconds > 0 ? "Resume Timer" : "Start Timer")
     }
 

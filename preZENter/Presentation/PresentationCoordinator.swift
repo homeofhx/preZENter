@@ -11,7 +11,7 @@ final class PresentationCoordinator {
     }
 
     var onSourceLost: ((ContentSource) -> Void)?
-    var onPresentationStatusChanged: ((Bool) -> Void)?
+    var onPresentedSourceChanged: ((ContentSource?) -> Void)?
     private(set) var liveWindows: [LiveWindow] = []
 
     private let desktopCapture = DesktopCaptureController()
@@ -26,7 +26,7 @@ final class PresentationCoordinator {
     private var isFadingToBlack = false
     private(set) var isPresenting = false {
         didSet {
-            if isPresenting != oldValue { onPresentationStatusChanged?(isPresenting) }
+            if isPresenting != oldValue { onPresentedSourceChanged?(isPresenting ? activeSource : nil) }
         }
     }
     private var settingsObservers: [NSObjectProtocol] = []
@@ -71,6 +71,11 @@ final class PresentationCoordinator {
     func removeLiveWindow(_ window: NSWindow) {
         liveWindows.removeAll { $0.window === window }
         updatePresentationStatus()
+    }
+
+    func updateConnectedCaptureDevices(in catalog: ContentSourceCatalog, keepsActive: Bool) {
+        videoDevicePipeline.updateConnectedDevices(Set(catalog.videoDevices.map { $0.uniqueID }), keepsActive: keepsActive)
+        iOSDevicePipeline.updateConnectedDevices(Set(catalog.iOSDevices.map { $0.uniqueID }), keepsActive: keepsActive)
     }
 
     func transition(to source: ContentSource?, sourceName: String?) {

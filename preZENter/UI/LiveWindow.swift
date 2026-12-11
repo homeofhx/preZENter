@@ -6,6 +6,7 @@ final class LiveWindow: NSWindowController {
     private var imageView: NSImageView!
     private var capturePreview: CapturePreviewView!
     private var idleView: NSImageView!
+    private let idleScreen = IdleScreen()
     private var sourceNameLabel: NSTextField!
     private var fadeOverlay: NSView!
     private var presentedSourceName = ""
@@ -133,7 +134,7 @@ final class LiveWindow: NSWindowController {
         guard let size = window?.contentView?.bounds.size,
               size.width > 0,
               size.height > 0 else { return }
-        idleView.image = IdleScreen.renderIdleScreenContents(for: size)
+        idleView.image = idleScreen.renderIdleScreenContents(for: size)
     }
 
     private func configureTitleBarTracking(contentView: NSView) {
@@ -176,16 +177,19 @@ final class LiveWindow: NSWindowController {
             forName: NSWindow.didResizeNotification,
             object: window,
             queue: .main) { [weak self] _ in
-                self?.refreshIdleScreenContents()
-                self?.layoutLiveWindowText()
+                guard let self = self else { return }
+                if !self.idleView.isHidden { self.refreshIdleScreenContents() }
+                self.layoutLiveWindowText()
         })
         lifecycleObservers.append(NotificationCenter.default.addObserver(
             forName: .idleScreenSettingsDidChange,
             object: nil,
             queue: .main) { [weak self] _ in
                 guard let self = self else { return }
+                self.idleScreen.invalidateBackground()
+                guard !self.idleView.isHidden else { return }
                 self.refreshIdleScreenContents()
-                if !self.idleView.isHidden { self.updateIdleScreenTimerVisibility() }
+                self.updateIdleScreenTimerVisibility()
         })
         lifecycleObservers.append(NotificationCenter.default.addObserver(
             forName: .liveWindowTextSettingsDidChange,

@@ -12,6 +12,8 @@ final class MenuBarShortcuts {
     
     let menuBarItem: NSStatusItem
     private var currentPresentedContentText: NSMenuItem?
+    private let recentContentsSeparator = NSMenuItem.separator()
+    private var recentContentItems: [NSMenuItem] = []
     
     private var timerText = ""
     private var isPresenting = false
@@ -63,6 +65,27 @@ final class MenuBarShortcuts {
         let title = sourceName.isEmpty ? "Select something to present..." : "Presenting \(sourceName)"
         currentPresentedContentText?.title = title
     }
+
+    func updateRecentContents(_ contents: [(source: ContentSource, title: String, isAvailable: Bool)], target: AppDelegate) {
+        guard let menu = menuBarItem.menu else { return }
+        recentContentItems.forEach { menu.removeItem($0) }
+        let insertionIndex = menu.index(of: recentContentsSeparator)
+
+        recentContentItems = contents.map { content in
+            let action = content.isAvailable ? #selector(AppDelegate.menuBarRecentContentHandler(_:)) : nil
+            let item = NSMenuItem(title: content.title, action: action, keyEquivalent: "")
+            item.target = target
+            item.representedObject = content.source
+            item.isEnabled = content.isAvailable
+            return item
+        }
+        if recentContentItems.isEmpty {
+            let emptyItem = NSMenuItem(title: "No recently presented content", action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            recentContentItems = [emptyItem]
+        }
+        for (offset, item) in recentContentItems.enumerated() { menu.insertItem(item, at: insertionIndex + offset) }
+    }
     
     private func setupMenu() {
         let menu = NSMenu()
@@ -75,12 +98,10 @@ final class MenuBarShortcuts {
         
         menu.addItem(NSMenuItem.separator())
         
-        let timerButton = NSMenuItem(title: "Start Timer", action: #selector(AppDelegate.menuBarPresenterTimerHandler), keyEquivalent: "")
-        timerButton.target = nil
-        menu.addItem(timerButton)
-        self.toggleMenuItem = timerButton
-        
-        menu.addItem(NSMenuItem.separator())
+        let recentContentsHeading = NSMenuItem(title: "Recently presented contents:", action: nil, keyEquivalent: "")
+        recentContentsHeading.isEnabled = false
+        menu.addItem(recentContentsHeading)
+        menu.addItem(recentContentsSeparator)
         
         let windowItem = NSMenuItem(title: "Application Windows", action: nil, keyEquivalent: "")
         windowItem.submenu = windowSubMenu
@@ -98,6 +119,13 @@ final class MenuBarShortcuts {
         iOSDeviceItem.submenu = iOSDeviceSubMenu
         menu.addItem(iOSDeviceItem)
         
+        menu.addItem(NSMenuItem.separator())
+
+        let timerButton = NSMenuItem(title: "Start Timer", action: #selector(AppDelegate.menuBarPresenterTimerHandler), keyEquivalent: "")
+        timerButton.target = nil
+        menu.addItem(timerButton)
+        self.toggleMenuItem = timerButton
+
         menu.addItem(NSMenuItem.separator())
         
         let displayItem = NSMenuItem(title: "Present On...", action: nil, keyEquivalent: "")
